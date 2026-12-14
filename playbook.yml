@@ -1,0 +1,237 @@
+---
+# ============================================================
+# PARTIE 4 - Playbook unique de déploiement Docker (app + db)
+# Environnement : VirtualBox local - Debian 13 (trixie) - ARM64
+# ============================================================
+# Ce playbook s'exécute sur TOUS les hôtes du groupe "docker_hosts"
+# (app-node + db-node). Chaque hôte n'exécute que les tâches qui
+# le concernent grâce à des conditions "when" basées sur les
+# groupes de l'inventaire (group_names).
+
+- name: Déploiement infrastructure Docker (préproduction VirtualBox - Debian 13)
+  hosts: docker_hosts
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - inventory/preprod/group_vars/all.yml
+    - inventory/preprod/group_vars/vault.yml
+
+  tasks:
+
+    # --------------------------------------------------------
+    # 1. Installation de Docker (commun à app-node et db-node)
+    # --------------------------------------------------------
+    - name: Mettre à jour le cache APT
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Installer les paquets prérequis
+      ansible.builtin.apt:
+        name: "{{ docker_packages }}"
+        state: present
+
+    - name: Créer le dossier des clés APT
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Ajouter la clé GPG officielle de Docker (Debian)
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/debian/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+        force: false
+
+    - name: Ajouter le dépôt APT officiel de Docker (architecture détectée)
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [arch={{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}
+          signed-by=/etc/apt/keyrings/docker.asc]
+          https://download.docker.com/linux/debian
+          {{ ansible_distribution_release }} stable
+        state: present
+        filename: docker
+
+    - name: Installer Docker Engine et le plugin Compose
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+
+    - name: Installer le SDK Python Docker (paquet Debian, requis par community.docker)
+      ansible.builtin.apt:
+        name: python3-docker
+        state: present
+
+    # --------------------------------------------------------
+    # 2. Démarrage et activation du service Docker (idempotent)
+    # --------------------------------------------------------
+    - name: Démarrer et activer le service Docker au boot
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Ajouter l'utilisateur SSH au groupe docker (usage sans sudo)
+      ansible.builtin.user:
+        name: "{{ ansible_user }}"
+        groups: docker
+        append: true
+
+    # --------------------------------------------------------
+    # 3. Déploiement du conteneur MySQL — uniquement sur db-node
+    # --------------------------------------------------------
+    - name: Créer un volume Docker persistant pour MySQL
+      community.docker.docker_volume:
+        name: mysql_data
+        state: present
+      when: "'db' in group_names"
+
+    - name: Déployer le conteneur MySQL (db-node uniquement)
+      community.docker.docker_container:
+        name: "{{ mysql_container_name }}"
+        image: "{{ mysql_image }}"
+        state: started
+        restart_policy: unless-stopped
+        pull: true
+        ports:
+          - "{{ mysql_host_port }}:{{ mysql_container_port }}"
+        volumes:
+          - "mysql_data:/var/lib/mysql"
+        env:
+          MYSQL_ROOT_PASSWORD: "{{ vault_mysql_root_password }}"
+      when: "'db' in group_names"
+
+    # La base et l'utilisateur applicatif sont gérés de façon DÉCLARATIVE
+    # avec community.mysql (et non via MYSQL_DATABASE/MYSQL_USER), car
+    # l'image MySQL n'applique ces variables qu'à la 1re initialisation
+    # du volume : la gestion par module reste correcte à chaque exécution.
+
+    - name: Attendre que MySQL (local) accepte les connexions
+      ansible.builtin.wait_for:
+        host: "127.0.0.1"
+        port: "{{ mysql_host_port }}"
+        timeout: 180
+      when: "'db' in group_names"
+
+    - name: Installer PyMySQL (paquet Debian, requis par community.mysql)
+      ansible.builtin.apt:
+        name: python3-pymysql
+        state: present
+      when: "'db' in group_names"
+
+    - name: Créer la base de données WordPress si elle n'existe pas
+      ansible.mysql.mysql_db:
+        name: "{{ mysql_database }}"
+        state: present
+        login_host: "127.0.0.1"
+        login_port: "{{ mysql_host_port }}"
+        login_user: root
+        login_password: "{{ vault_mysql_root_password }}"
+      register: db_create
+      until: db_create is succeeded
+      retries: 10
+      delay: 6
+      when: "'db' in group_names"
+
+    - name: Créer/mettre à jour l'utilisateur applicatif WordPress
+      ansible.mysql.mysql_user:
+        name: "{{ mysql_user }}"
+        password: "{{ vault_mysql_user_password }}"
+        priv: "{{ mysql_database }}.*:ALL"
+        host: "%"
+        state: present
+        login_host: "127.0.0.1"
+        login_port: "{{ mysql_host_port }}"
+        login_user: root
+        login_password: "{{ vault_mysql_root_password }}"
+      when: "'db' in group_names"
+
+    # --------------------------------------------------------
+    # 4. Déploiement du conteneur WordPress — app-node uniquement
+    # --------------------------------------------------------
+    - name: Attendre que MySQL (db-node) accepte les connexions réseau
+      ansible.builtin.wait_for:
+        host: "{{ hostvars[groups['db'][0]]['ansible_host'] }}"
+        port: "{{ mysql_host_port }}"
+        timeout: 300
+      when: "'app' in group_names"
+
+    - name: Déployer le conteneur WordPress (app-node uniquement)
+      community.docker.docker_container:
+        name: "{{ wordpress_container_name }}"
+        image: "{{ wordpress_image }}"
+        state: started
+        restart_policy: unless-stopped
+        pull: true
+        ports:
+          - "{{ wordpress_host_port }}:{{ wordpress_container_port }}"
+        env:
+          WORDPRESS_DB_HOST: "{{ hostvars[groups['db'][0]]['ansible_host'] }}:{{ mysql_host_port }}"
+          WORDPRESS_DB_NAME: "{{ mysql_database }}"
+          WORDPRESS_DB_USER: "{{ mysql_user }}"
+          WORDPRESS_DB_PASSWORD: "{{ vault_mysql_user_password }}"
+      when: "'app' in group_names"
+
+    # --------------------------------------------------------
+    # 4bis. Installation automatique du site WordPress (wp-cli)
+    #       Idempotent : wp-cli détecte une installation existante
+    # --------------------------------------------------------
+    - name: Installer wp-cli dans le conteneur WordPress
+      community.docker.docker_container_exec:
+        container: "{{ wordpress_container_name }}"
+        command: >-
+          bash -c "test -x /usr/local/bin/wp ||
+          (curl -sO https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar &&
+          chmod +x wp-cli.phar && mv wp-cli.phar /usr/local/bin/wp && echo installed)"
+      register: wpcli_install
+      changed_when: "'installed' in (wpcli_install.stdout | default(''))"
+      when: "'app' in group_names"
+
+    - name: Attendre que WordPress réponde en HTTP
+      ansible.builtin.uri:
+        url: "http://localhost:{{ wordpress_host_port }}/wp-login.php"
+        status_code: [200, 302]
+      register: wp_ready
+      until: wp_ready.status in [200, 302]
+      retries: 12
+      delay: 5
+      when: "'app' in group_names"
+
+    - name: Installer et configurer le site WordPress via wp-cli
+      community.docker.docker_container_exec:
+        container: "{{ wordpress_container_name }}"
+        command: >-
+          wp core install --allow-root --path=/var/www/html
+          --url="{{ wp_site_url }}"
+          --title="{{ wp_site_title }}"
+          --admin_user="{{ wp_admin_user }}"
+          --admin_password="{{ vault_wp_admin_password }}"
+          --admin_email="{{ wp_admin_email }}"
+      register: wp_install
+      failed_when: >-
+        wp_install.rc != 0 and
+        'already installed' not in (wp_install.stderr | default(''))
+      changed_when: "'Success' in (wp_install.stdout | default(''))"
+      when: "'app' in group_names"
+
+    # --------------------------------------------------------
+    # 5. Vérification post-déploiement
+    # --------------------------------------------------------
+    - name: Récupérer l'état du conteneur attendu sur cet hôte
+      community.docker.docker_container_info:
+        name: "{{ mysql_container_name if 'db' in group_names else wordpress_container_name }}"
+      register: container_status
+
+    - name: Afficher l'état du conteneur déployé sur cet hôte
+      ansible.builtin.debug:
+        msg: >-
+          Conteneur {{ container_status.container.Name }} :
+          {{ container_status.container.State.Status }}

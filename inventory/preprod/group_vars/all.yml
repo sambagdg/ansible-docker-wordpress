@@ -1,0 +1,41 @@
+# ============================================================
+# PARTIE 2 - Variables de déploiement (aucune valeur sensible ici)
+# ============================================================
+ 
+# Paquets nécessaires avant d'installer Docker
+docker_packages:
+  - apt-transport-https
+  - ca-certificates
+  - curl
+  - gnupg
+  - lsb-release
+ 
+# Module Python requis par le module Ansible "community.docker.docker_container"
+docker_python_package: docker
+ 
+# --- Conteneur base de données (backend WordPress) ---
+mysql_container_name: "mysql_db"
+mysql_image: "mysql:8.0"
+mysql_host_port: 3306
+mysql_container_port: 3306
+mysql_database: "wordpress"
+mysql_user: "wp_user"
+ 
+# --- Conteneur applicatif WordPress ---
+wordpress_container_name: "wordpress_app"
+wordpress_image: "wordpress:php8.2-apache"
+wordpress_host_port: 80
+wordpress_container_port: 80
+ 
+# --- Configuration du site WordPress (utilisée par wp-cli) ---
+wp_site_title: "Site vitrine - TP Ansible"
+wp_admin_user: "wpadmin"
+wp_admin_email: "admin@example.com"
+# wp_site_url doit correspondre à l'IP/nom réellement utilisé pour accéder
+# au site depuis un navigateur (IP publique ou privée selon le contexte).
+wp_site_url: "http://192.168.56.20"
+ 
+# Les mots de passe (vault_mysql_root_password, vault_mysql_user_password,
+# vault_wp_admin_password) sont définis dans group_vars/vault.yml, fichier
+# chiffré avec Ansible Vault (voir Partie 3). Ils sont réutilisés ici par
+# référence dans le playbook.

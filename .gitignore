@@ -1,0 +1,14 @@
+# Fichiers macOS
+.DS_Store
+
+# Sauvegardes locales
+*.bak
+*.ok
+
+# Mot de passe Ansible Vault : ne JAMAIS versionner
+.vault_pass
+*.vault_pass
+vault_pass.txt
+
+# Fichiers temporaires Ansible
+*.retry
